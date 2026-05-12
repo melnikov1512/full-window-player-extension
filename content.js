@@ -10,7 +10,6 @@
 
 const EXTENSION_ID = 'fwp';
 const BODY_ACTIVE_CLASS = 'fwp-fullwindow-active';
-const SHADOW_HOST_ID = 'fwp-shadow-host';
 
 /** CSS applied to the player container when active */
 const PLAYER_ACTIVE_STYLES = {
@@ -94,9 +93,9 @@ let playerOriginalNextSibling = null;
 let videoWaitObserver = null;
 let videoWaitTimeout = null;
 
-/** Shadow DOM host for the floating button */
-let shadowHost = null;
-let shadowButton = null;
+/** Idle tracking — auto-hide controls & cursor after inactivity */
+let idleTimer = null;
+let idleHandlers = null;
 
 // ─── Site Config Resolution ───────────────────────────────────────────────────
 
@@ -244,6 +243,83 @@ function applyImportantStyles(el, styles) {
   }
 }
 
+// ─── Idle Tracking (auto-hide controls & cursor) ─────────────────────────────
+
+const IDLE_CLASS = 'fwp-idle';
+const IDLE_TIMEOUT_MS = 3000;
+
+/**
+ * Start mouse-idle tracking on the active player container.
+ *
+ * - On mouse movement/click/key: resets the timer, dispatches `mouseenter`
+ *   so the player's own control-show logic fires, removes IDLE_CLASS.
+ * - After IDLE_TIMEOUT_MS of inactivity: adds IDLE_CLASS (CSS hides cursor via
+ *   content.css) and dispatches `mouseleave` to trigger the player's built-in
+ *   control-hide mechanism (works with Clappr, Video.js, Plyr, etc.).
+ *
+ * @param {Element} playerContainer
+ * @param {number} [timeoutMs]
+ */
+function startIdleTracking(playerContainer, timeoutMs = IDLE_TIMEOUT_MS) {
+  stopIdleTracking();
+
+  function onActive() {
+    clearTimeout(idleTimer);
+    const wasIdle = playerContainer.classList.contains(IDLE_CLASS);
+    if (wasIdle) {
+      playerContainer.classList.remove(IDLE_CLASS);
+      // Tell the player the pointer has returned → controls reappear
+      // Dispatch both PointerEvent (Vidstack) and MouseEvent (legacy players)
+      playerContainer.dispatchEvent(new PointerEvent('pointermove',  { bubbles: true, cancelable: true, pointerType: 'mouse' }));
+      playerContainer.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true, cancelable: true, pointerType: 'mouse' }));
+      playerContainer.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, cancelable: true }));
+      playerContainer.dispatchEvent(new MouseEvent('mouseover',  { bubbles: true, cancelable: true }));
+    }
+    idleTimer = setTimeout(onIdle, timeoutMs);
+  }
+
+  function onIdle() {
+    playerContainer.classList.add(IDLE_CLASS);
+    // Tell the player the pointer has left → controls auto-hide
+    // Dispatch both PointerEvent (Vidstack) and MouseEvent (legacy players)
+    playerContainer.dispatchEvent(new PointerEvent('pointermove',  { bubbles: true, cancelable: true, pointerType: 'mouse' }));
+    playerContainer.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true, cancelable: true, pointerType: 'mouse' }));
+    playerContainer.dispatchEvent(new PointerEvent('pointerout',   { bubbles: true, cancelable: true, pointerType: 'mouse' }));
+    playerContainer.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true, cancelable: true }));
+    playerContainer.dispatchEvent(new MouseEvent('mouseout',   { bubbles: true, cancelable: true }));
+  }
+
+  document.addEventListener('mousemove',  onActive, { passive: true });
+  document.addEventListener('mousedown',  onActive, { passive: true });
+  document.addEventListener('touchstart', onActive, { passive: true });
+  document.addEventListener('keydown',    onActive, { passive: true });
+
+  idleHandlers = { onActive };
+
+  // Kick off the timer — don't hide immediately on activation
+  onActive();
+}
+
+/**
+ * Stop idle tracking and restore the player to its non-idle state.
+ */
+function stopIdleTracking() {
+  clearTimeout(idleTimer);
+  idleTimer = null;
+
+  if (idleHandlers) {
+    document.removeEventListener('mousemove',  idleHandlers.onActive);
+    document.removeEventListener('mousedown',  idleHandlers.onActive);
+    document.removeEventListener('touchstart', idleHandlers.onActive);
+    document.removeEventListener('keydown',    idleHandlers.onActive);
+    idleHandlers = null;
+  }
+
+  if (activePlayerContainer) {
+    activePlayerContainer.classList.remove(IDLE_CLASS);
+  }
+}
+
 // ─── Activate / Deactivate ───────────────────────────────────────────────────
 
 /**
@@ -351,8 +427,11 @@ function activateWithElement(playerContainer, config) {
   saveStyles(document.body);
   document.body.classList.add(BODY_ACTIVE_CLASS);
 
+  // ── Idle tracking (auto-hide controls & cursor) ───────────────────────────
+  const idleTimeout = config?.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
+  startIdleTracking(playerContainer, idleTimeout);
+
   isActive = true;
-  updateButton();
   safeSendMessage({ action: 'stateChanged', isActive: true });
 }
 
@@ -385,7 +464,7 @@ function hasConstrainedAncestor(el) {
 function findStickyElements() {
   const result = [];
   for (const el of document.querySelectorAll('*')) {
-    if (el.id === SHADOW_HOST_ID || el.id === 'fwp-portal') continue;
+    if (el.id === 'fwp-portal') continue;
     const pos = window.getComputedStyle(el).position;
     if (pos === 'fixed' || pos === 'sticky') result.push(el);
   }
@@ -476,6 +555,9 @@ function resolveConfigPlayer(config) {
 function deactivateFullWindow() {
   if (!isActive) return;
 
+  // Stop idle tracking first
+  stopIdleTracking();
+
   // Cancel any pending video wait
   if (videoWaitObserver) {
     videoWaitObserver.disconnect();
@@ -527,7 +609,6 @@ function deactivateFullWindow() {
   }
 
   isActive = false;
-  updateButton();
   safeSendMessage({ action: 'stateChanged', isActive: false });
 }
 
@@ -538,105 +619,6 @@ function toggleFullWindow() {
   } else {
     activateFullWindow();
   }
-}
-
-// ─── Floating Button (Shadow DOM) ─────────────────────────────────────────────
-
-const BUTTON_STYLES = `
-  :host {
-    all: initial;
-  }
-  .fwp-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    background: rgba(0, 0, 0, 0.72);
-    border: 1.5px solid rgba(255, 255, 255, 0.18);
-    color: #fff;
-    font-size: 20px;
-    cursor: pointer;
-    outline: none;
-    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
-    transition: background 0.18s, transform 0.12s, box-shadow 0.18s;
-    padding: 0;
-    line-height: 1;
-    -webkit-font-smoothing: antialiased;
-    user-select: none;
-    box-sizing: border-box;
-  }
-  .fwp-btn:hover {
-    background: rgba(20, 20, 20, 0.92);
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.6);
-    transform: scale(1.08);
-  }
-  .fwp-btn:active {
-    transform: scale(0.95);
-  }
-  .fwp-btn[data-active="true"] {
-    background: rgba(124, 58, 237, 0.85);
-    border-color: rgba(167, 139, 250, 0.5);
-  }
-  .fwp-btn[data-active="true"]:hover {
-    background: rgba(124, 58, 237, 0.95);
-  }
-`;
-
-/** Inject the floating button inside a Shadow DOM to isolate it from page CSS. */
-function injectFloatingButton() {
-  // Idempotency guard
-  if (document.getElementById(SHADOW_HOST_ID)) return;
-
-  shadowHost = document.createElement('div');
-  shadowHost.id = SHADOW_HOST_ID;
-  // Host element positioning — outside shadow so page cannot override our z-index
-  shadowHost.style.cssText = [
-    'position:fixed',
-    'bottom:20px',
-    'right:20px',
-    'z-index:2147483647',
-    'pointer-events:auto',
-    'display:none', // hidden until video detected
-  ].join(';');
-
-  const shadow = shadowHost.attachShadow({ mode: 'open' });
-
-  const style = document.createElement('style');
-  style.textContent = BUTTON_STYLES;
-  shadow.appendChild(style);
-
-  shadowButton = document.createElement('button');
-  shadowButton.className = 'fwp-btn';
-  shadowButton.setAttribute('title', 'Full Window Player (Ctrl+Shift+F)');
-  shadowButton.setAttribute('data-active', 'false');
-  shadowButton.textContent = '⛶';
-  shadowButton.addEventListener('click', (e) => {
-    e.stopPropagation();
-    toggleFullWindow();
-  });
-
-  shadow.appendChild(shadowButton);
-  document.body.appendChild(shadowHost);
-}
-
-/** Update the floating button's visible state to match isActive. */
-function updateButton() {
-  if (!shadowButton || !shadowHost) return;
-  shadowButton.setAttribute('data-active', String(isActive));
-  shadowButton.textContent = isActive ? '✕' : '⛶';
-  shadowButton.setAttribute('title', isActive ? 'Exit Full Window (Ctrl+Shift+F)' : 'Full Window Player (Ctrl+Shift+F)');
-}
-
-/** Show the floating button (only when a video is present on the page). */
-function showButton() {
-  if (shadowHost) shadowHost.style.display = '';
-}
-
-/** Hide the floating button. */
-function hideButton() {
-  if (shadowHost) shadowHost.style.display = 'none';
 }
 
 // ─── Video Presence Observer ──────────────────────────────────────────────────
@@ -654,24 +636,11 @@ function pageHasPlayer() {
   return false;
 }
 
-/**
- * Watches the DOM for video elements / player containers appearing or disappearing.
- * Shows / hides the floating button accordingly.
- */
+/** Exit full-window mode if the page no longer has a player. */
 function startVideoPresenceObserver() {
-  const check = () => {
-    const hasPlayer = pageHasPlayer();
-    if (hasPlayer) {
-      showButton();
-    } else {
-      hideButton();
-      if (isActive) deactivateFullWindow();
-    }
-  };
-
-  check();
-
-  const observer = new MutationObserver(check);
+  const observer = new MutationObserver(() => {
+    if (isActive && !pageHasPlayer()) deactivateFullWindow();
+  });
   observer.observe(document.documentElement, { childList: true, subtree: true });
 }
 
@@ -753,15 +722,5 @@ function safeSendMessage(msg) {
   // Run only in the top-level frame to avoid interference from iframes
   if (window !== window.top) return;
 
-  // Inject floating button into Shadow DOM
-  if (document.body) {
-    injectFloatingButton();
-    startVideoPresenceObserver();
-  } else {
-    // body not yet available — wait
-    document.addEventListener('DOMContentLoaded', () => {
-      injectFloatingButton();
-      startVideoPresenceObserver();
-    });
-  }
+  startVideoPresenceObserver();
 })();
