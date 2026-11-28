@@ -97,6 +97,10 @@ let videoWaitTimeout = null;
 let idleTimer = null;
 let idleHandlers = null;
 
+/** Idle tracking — auto-hide controls & cursor after inactivity */
+let idleTimer = null;
+let idleHandlers = null;
+
 // ─── Site Config Resolution ───────────────────────────────────────────────────
 
 /**
