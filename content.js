@@ -128,8 +128,8 @@ function getSiteConfig() {
 function looksLikePlayerContainer(el) {
   if (!el || el === document.body || el === document.documentElement) return false;
   const rect = el.getBoundingClientRect();
-  if (rect.width < 200 || rect.height < 150) return false;
-  return true;
+  return !(rect.width < 200 || rect.height < 150);
+
 }
 
 const PLAYER_SELECTORS = [
